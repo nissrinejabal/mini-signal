@@ -1,143 +1,73 @@
-"""
-messaging.py — Chiffrement hybride, authentification et signature des messages.
-
-Envoi (Alice -> Bob) :
-  1. Clé AES-GCM fraîche de 256 bits + nonce de 12 octets (os.urandom, jamais random).
-  2. En-tête {expéditeur, destinataire, date, nom de fichier} utilisé comme AAD :
-     authentifié mais lisible.
-  3. Contenu chiffré avec AES-GCM (clé, nonce, AAD).
-  4. Clé AES chiffrée pour Bob avec RSA-OAEP (SHA-256, MGF1-SHA-256).
-  5. Alice signe avec RSA-PSS une représentation déterministe de
-     {en-tête, nonce, clé AES chiffrée, chiffré}.
-
-Réception (Bob) :
-  1. Vérifie la signature avec la clé publique de signature d'Alice -> sinon REFUS.
-  2. Déchiffre la clé AES avec sa clé privée RSA-OAEP.
-  3. Déchiffre avec AES-GCM en fournissant la même AAD -> échec si modification.
-"""
-
-import base64
-import json
-import os
+import base64, json, os, hashlib
 from datetime import datetime, timezone
-
-from cryptography.exceptions import InvalidSignature, InvalidTag
-from cryptography.hazmat.primitives import hashes
+from pathlib import Path
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-import keys
-
 # Paramètres imposés par le sujet
-OAEP_PADDING = padding.OAEP(
-    mgf=padding.MGF1(algorithm=hashes.SHA256()),
-    algorithm=hashes.SHA256(),
-    label=None,
-)
-PSS_PADDING = padding.PSS(
-    mgf=padding.MGF1(hashes.SHA256()),
-    salt_length=padding.PSS.MAX_LENGTH,
-)
-NONCE_SIZE = 12  # octets
+OAEP = padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None)
+PSS = padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=padding.PSS.MAX_LENGTH)
 
+# ---------- petits outils ----------
+def b64(data):            # octets -> texte
+    return base64.b64encode(data).decode()
 
-class MessageRejected(Exception):
-    """Levée quand un message doit être refusé (signature ou intégrité invalide)."""
-
-
-# ---------- Outils d'encodage ----------
-
-def b64e(data: bytes) -> str:
-    return base64.b64encode(data).decode("ascii")
-
-
-def b64d(text: str) -> bytes:
+def unb64(text):          # texte -> octets
     return base64.b64decode(text)
 
+def canonical(data):      # dict -> toujours les mêmes octets
+    return json.dumps(data, sort_keys=True).encode()
 
-def canonical_bytes(data: dict) -> bytes:
-    """Représentation déterministe : mêmes données -> toujours les mêmes octets
-    (clés triées). Les valeurs binaires sont déjà en base64."""
-    return json.dumps(data, sort_keys=True).encode("utf-8")
+def load_public(name, usage):
+    return serialization.load_pem_public_key(Path(f"keys/{name}_{usage}_public.pem").read_bytes())
 
+def load_private(name, usage, password):
+    return serialization.load_pem_private_key(
+        Path(f"keys/{name}_{usage}_private.pem").read_bytes(), password=password.encode())
 
-def _signed_part(msg: dict) -> bytes:
-    """Les champs couverts par la signature : en-tête, nonce, clé AES chiffrée, chiffré."""
-    return canonical_bytes({
-        "header": msg["header"],
-        "nonce": msg["nonce"],
-        "encrypted_key": msg["encrypted_key"],
-        "ciphertext": msg["ciphertext"],
-    })
+def fingerprint(data):    # empreinte SHA-256 (comparaison seulement)
+    return hashlib.sha256(data).hexdigest()
 
+# ---------- ENVOI (Alice) ----------
+def send(sender, recipient, text, password):
+    from directory import get_verified_public
 
-# ---------- Envoi ----------
-
-def encrypt_message(sender: str, recipient: str, content: bytes,
-                    sender_password: str, filename: str | None = None) -> dict:
-    """Chiffre et signe un message (ou un fichier). Renvoie un dict sérialisable en JSON."""
-
-    # 1. Clé AES-256 fraîche et nonce de 12 octets (générateurs cryptographiques)
+    # 1. Clé AES fraîche + nonce
     aes_key = AESGCM.generate_key(bit_length=256)
-    nonce = os.urandom(NONCE_SIZE)  # nouvelle clé à chaque message -> nonce jamais réutilisé avec elle
+    nonce = os.urandom(12)
 
-    # 2. En-tête = AAD (authentifié, non chiffré)
-    header = {
-        "from": sender,
-        "to": recipient,
-        "date": datetime.now(timezone.utc).isoformat(),
-        "filename": filename,
-    }
-    aad = canonical_bytes(header)
+    # 2. En-tête = AAD (lisible mais authentifié)
+    header = {"from": sender, "to": recipient,
+              "date": datetime.now(timezone.utc).isoformat()}
 
-    # 3. Chiffrement du contenu avec AES-GCM
-    ciphertext = AESGCM(aes_key).encrypt(nonce, content, aad)
+    # 3. Chiffrement AES-GCM avec l'en-tête en AAD
+    ciphertext = AESGCM(aes_key).encrypt(nonce, text.encode(), canonical(header))
 
-    # 4. Chiffrement de la clé AES pour le destinataire avec RSA-OAEP
-    recipient_enc_pub = keys.load_public(recipient, "enc")
-    encrypted_key = recipient_enc_pub.encrypt(aes_key, OAEP_PADDING)
+    # 4. Clé AES chiffrée pour le destinataire (RSA-OAEP), avec la clé du CERTIFICAT vérifié
+    encrypted_key = get_verified_public(recipient, "enc").encrypt(aes_key, OAEP)
 
-    msg = {
-        "header": header,
-        "nonce": b64e(nonce),
-        "encrypted_key": b64e(encrypted_key),
-        "ciphertext": b64e(ciphertext),
-    }
+    msg = {"header": header, "nonce": b64(nonce),
+           "encrypted_key": b64(encrypted_key), "ciphertext": b64(ciphertext)}
 
-    # 5. Signature RSA-PSS par l'expéditeur
-    sender_sig_priv = keys.load_private(sender, "sig", sender_password)
-    signature = sender_sig_priv.sign(_signed_part(msg), PSS_PADDING, hashes.SHA256())
-    msg["signature"] = b64e(signature)
+    # 5. Signature RSA-PSS de TOUT (en-tête, nonce, clé chiffrée, chiffré)
+    signature = load_private(sender, "sig", password).sign(canonical(msg), PSS, hashes.SHA256())
+    msg["signature"] = b64(signature)
     return msg
 
-
-# ---------- Réception ----------
-
-def decrypt_message(msg: dict, recipient: str, recipient_password: str) -> bytes:
-    """Vérifie puis déchiffre un message. Lève MessageRejected en cas de problème."""
+# ---------- RÉCEPTION (Bob) ----------
+def receive(msg, recipient, password):
+    from directory import get_verified_public
     header = msg["header"]
 
-    if header["to"] != recipient:
-        raise MessageRejected("Ce message n'est pas destiné à cet utilisateur.")
+    # 1. Vérifier la signature AVANT de déchiffrer, avec la clé du CERTIFICAT vérifié
+    signed = {k: msg[k] for k in ["header", "nonce", "encrypted_key", "ciphertext"]}
+    get_verified_public(header["from"], "sig").verify(unb64(msg["signature"]), canonical(signed),
+                                                      PSS, hashes.SHA256())
 
-    # 1. Vérification de la signature AVANT tout déchiffrement
-    sender_sig_pub = keys.load_public(header["from"], "sig")
-    try:
-        sender_sig_pub.verify(b64d(msg["signature"]), _signed_part(msg),
-                              PSS_PADDING, hashes.SHA256())
-    except InvalidSignature:
-        raise MessageRejected("Signature invalide : expéditeur non authentifié ou message modifié.")
+    # 2. Récupérer la clé AES (RSA-OAEP)
+    aes_key = load_private(recipient, "enc", password).decrypt(unb64(msg["encrypted_key"]), OAEP)
 
-    # 2. Déchiffrement de la clé AES avec RSA-OAEP
-    recipient_enc_priv = keys.load_private(recipient, "enc", recipient_password)
-    try:
-        aes_key = recipient_enc_priv.decrypt(b64d(msg["encrypted_key"]), OAEP_PADDING)
-    except ValueError:
-        raise MessageRejected("Impossible de déchiffrer la clé AES.")
-
-    # 3. Déchiffrement AES-GCM avec la même AAD (l'en-tête)
-    aad = canonical_bytes(header)
-    try:
-        return AESGCM(aes_key).decrypt(b64d(msg["nonce"]), b64d(msg["ciphertext"]), aad)
-    except InvalidTag:
-        raise MessageRejected("Échec AES-GCM : contenu ou en-tête modifié.")
+    # 3. Déchiffrer avec la MÊME AAD
+    return AESGCM(aes_key).decrypt(unb64(msg["nonce"]), unb64(msg["ciphertext"]),
+                                   canonical(header)).decode()

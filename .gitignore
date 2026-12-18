@@ -1,0 +1,8 @@
+keys/
+public_keys/
+directory/
+messages/
+received/
+venv/
+__pycache__/
+*.pem
